@@ -11,7 +11,10 @@ class ServiceNotRegisteredError(Exception):
         else:
             self.service_type = service_type_or_message
             name = service_type_or_message.__name__
-            super().__init__(f"Service '{name}' is not registered")
+            super().__init__(
+                f"Service '{name}' is not registered. "
+                "Register it with builder.services.add_*()"
+            )
 
 
 class CircularDependencyError(Exception):

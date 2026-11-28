@@ -1,7 +1,12 @@
 """Tests for the Services container."""
 
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 
+import fastapi_app_builder.container as container_module
 from fastapi_app_builder import ServiceNotRegisteredError, Services
 from fastapi_app_builder.container import get_request_scope
 
@@ -261,3 +266,68 @@ class TestInstaller:
         assert services.is_registered(IGreetingService)
         assert services.is_registered(IUserRepository)
         assert services.is_registered(IUserService)
+
+
+class TestThreadSafety:
+    """Sync endpoints and dependencies run in FastAPI's threadpool."""
+
+    def test_concurrent_resolution_is_not_reported_as_circular(
+        self, services: Services
+    ) -> None:
+        class SlowService:
+            def __init__(self) -> None:
+                time.sleep(0.002)  # Releases the GIL, like any I/O would
+
+        services.add_transient(SlowService)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(lambda _: services.resolve(SlowService), range(40)))
+
+        assert all(isinstance(result, SlowService) for result in results)
+
+    def test_singleton_created_once_under_contention(
+        self, services: Services
+    ) -> None:
+        created: list[object] = []
+
+        class SlowSingleton:
+            def __init__(self) -> None:
+                time.sleep(0.005)
+                created.append(self)
+
+        services.add_singleton(SlowSingleton)
+        barrier = threading.Barrier(8)
+
+        def resolve_together(_: int) -> object:
+            barrier.wait()
+            return services.resolve(SlowSingleton)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(resolve_together, range(8)))
+
+        assert len(created) == 1
+        assert all(result is created[0] for result in results)
+
+
+class TestConstructorInspection:
+    """Constructor type hints are read once per class, not per instance."""
+
+    def test_type_hints_read_once_per_class(
+        self, services: Services, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        inspected: list[object] = []
+        real_get_type_hints = container_module.get_type_hints
+
+        def counting_get_type_hints(obj: object, *args: object, **kwargs: object):
+            inspected.append(obj)
+            return real_get_type_hints(obj, *args, **kwargs)
+
+        monkeypatch.setattr(container_module, "get_type_hints", counting_get_type_hints)
+        services.add_transient(IUserRepository, UserRepository)
+        services.add_transient(IUserService, UserService)
+
+        for _ in range(5):
+            services.resolve(IUserService)
+
+        # UserService.__init__ and UserRepository's (inherited) __init__
+        assert len(inspected) == 2

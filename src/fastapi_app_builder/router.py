@@ -1,17 +1,17 @@
 from __future__ import annotations
 
-import inspect
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, get_type_hints
+from typing import TYPE_CHECKING, Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 from fastapi.types import IncEx
 from starlette.responses import Response
 from starlette.routing import BaseRoute
 
 from .container import Services
+from .wrapper import wrap_endpoint
 
 if TYPE_CHECKING:
     from fastapi.params import Depends as DependsType
@@ -395,9 +395,7 @@ class InjectableRouter:
         )
 
         for route in self._pending_routes:
-            wrapped_endpoint = _wrap_endpoint_with_depends(
-                route.endpoint, services
-            )
+            wrapped_endpoint = wrap_endpoint(route.endpoint, services)
 
             # Build kwargs, only including non-None values
             route_kwargs: dict[str, Any] = {
@@ -438,74 +436,3 @@ class InjectableRouter:
     def routes(self) -> list[PendingRoute]:
         """Get all pending routes for validation."""
         return self._pending_routes
-
-
-def _create_service_dependency(
-    service_type: type,
-    services: Services,
-) -> Callable[[], Any]:
-    """Create a FastAPI dependency function for a service type."""
-
-    def dependency() -> Any:
-        return services.resolve(service_type)
-
-    return dependency
-
-
-def _wrap_endpoint_with_depends(
-    endpoint: Callable[..., Any],
-    services: Services,
-) -> Callable[..., Any]:
-    """Wrap endpoint to use FastAPI Depends for service injection."""
-    from functools import wraps
-
-    sig = inspect.signature(endpoint)
-
-    try:
-        hints = get_type_hints(endpoint)
-    except Exception:
-        return endpoint
-
-    # Identify service parameters
-    service_params: dict[str, type] = {}
-    for name, hint in hints.items():
-        if name == "return":
-            continue
-        if services.is_registered(hint):
-            service_params[name] = hint
-
-    if not service_params:
-        return endpoint
-
-    # Build new parameters with Depends
-    new_params = []
-    for param in sig.parameters.values():
-        if param.name in service_params:
-            service_type = service_params[param.name]
-            dependency = _create_service_dependency(service_type, services)
-            new_param = param.replace(
-                default=Depends(dependency),
-                annotation=Any,
-            )
-            new_params.append(new_param)
-        else:
-            new_params.append(param)
-
-    is_async = inspect.iscoroutinefunction(endpoint)
-
-    if is_async:
-
-        @wraps(endpoint)
-        async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-            return await endpoint(*args, **kwargs)
-
-        async_wrapper.__signature__ = sig.replace(parameters=new_params)  # type: ignore[attr-defined]
-        return async_wrapper
-    else:
-
-        @wraps(endpoint)
-        def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
-            return endpoint(*args, **kwargs)
-
-        sync_wrapper.__signature__ = sig.replace(parameters=new_params)  # type: ignore[attr-defined]
-        return sync_wrapper

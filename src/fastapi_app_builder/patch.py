@@ -1,7 +1,14 @@
 """Monkey-patching utilities to make standard APIRouter work with DI.
 
-This module patches FastAPI's parameter analysis to recognize potential
-service types (Protocols, ABCs) and automatically inject them using Depends.
+This module patches FastAPI so parameters typed with a service (a Protocol, an
+abstract class, or a registered concrete class) are injected automatically:
+
+- Endpoints: when a route is added, its service parameters are hidden from
+  FastAPI and resolved by a thin wrapper in one call per request. This skips
+  FastAPI's per-parameter ``Depends()`` machinery (see wrapper.py).
+- Everything else FastAPI analyzes, such as your own ``Depends()`` functions,
+  and endpoints that can't be wrapped: service parameters become
+  ``Depends()`` on a resolver.
 
 The patch is applied at module import time, and service resolution happens
 at request time. This allows routers to be defined in separate files and
@@ -21,18 +28,26 @@ from __future__ import annotations
 
 import functools
 import inspect
-from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, Protocol
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING, Any
 
 from fastapi import Depends
 
+from .container import is_potential_service_type
+from .exceptions import ServiceNotRegisteredError
+from .wrapper import find_service_params, inject_services
+
 if TYPE_CHECKING:
+    from fastapi.routing import APIRouter
+
     from .container import Services
 
 # Global registry - shared across all Services instances
 _global_services: Services | None = None
 _patched = False
 _original_analyze_param: Any = None
+_original_add_api_route: Any = None
+_original_add_api_websocket_route: Any = None
 
 
 def set_global_services(services: Services) -> None:
@@ -46,65 +61,85 @@ def get_global_services() -> Services | None:
     return _global_services
 
 
-def _is_potential_service_type(annotation: Any) -> bool:
-    """Check if an annotation looks like a service type (Protocol or ABC).
+def _require_global_services() -> Services:
+    services = _global_services
+    if services is None:
+        raise ServiceNotRegisteredError(
+            "No service container configured. "
+            "Create an AppBuilder before handling requests."
+        )
+    return services
 
-    This is used at decoration time to determine if a parameter should be
-    treated as an injectable service. We check for Protocol and ABC because
-    these are commonly used for interface definitions in DI patterns.
+
+def _is_injectable(annotation: type) -> bool:
+    """Whether a parameter typed ``annotation`` should be injected.
+
+    Protocols and abstract classes always are, so they work before they are
+    registered. Concrete classes only once they are registered.
     """
-    if not isinstance(annotation, type):
-        return False
-
-    # Check if it's a Protocol
-    # Protocol classes have _is_protocol attribute set to True
-    if getattr(annotation, '_is_protocol', False):
+    if is_potential_service_type(annotation):
         return True
+    services = _global_services
+    return services is not None and services.is_registered(annotation)
 
-    # Check if any base class is a Protocol
-    for base in getattr(annotation, '__mro__', []):
-        if getattr(base, '_is_protocol', False) and base is not Protocol:
-            return True
 
-    # Check if it's an ABC (Abstract Base Class)
-    from abc import ABC, ABCMeta
-    if isinstance(annotation, ABCMeta) or ABC in getattr(annotation, '__mro__', []):
-        # But not built-in ABCs like Sequence, Mapping, etc.
-        module = getattr(annotation, '__module__', '')
-        if not module.startswith('collections') and not module.startswith('typing'):
-            return True
+def _inject_endpoint(endpoint: Callable[..., Any]) -> Callable[..., Any]:
+    """Wrap an endpoint so its service parameters bypass ``Depends()``."""
+    service_params = find_service_params(endpoint, _is_injectable)
+    if not service_params:
+        return endpoint
+    return inject_services(endpoint, service_params, _require_global_services)
 
-    return False
+
+def _make_resolver(service_type: type) -> Callable[[], Awaitable[Any]]:
+    """Create the request-time dependency that resolves ``service_type``.
+
+    It is ``async def`` on purpose. FastAPI runs plain ``def`` dependencies
+    in a threadpool, which costs a thread hop for every injected service on
+    every request. Resolving is plain CPU work, so it runs directly on the
+    event loop instead.
+    """
+
+    async def resolver() -> Any:
+        return _require_global_services().resolve(service_type)
+
+    return resolver
 
 
 def _apply_patch() -> None:
-    """Apply the FastAPI patch to recognize injectable types.
+    """Apply the FastAPI patches that make service parameters injectable.
 
-    This patch intercepts FastAPI's parameter analysis and:
-    1. At decoration time: detects potential service types (Protocols, ABCs)
-    2. At request time: resolves the actual service from the container
+    1. ``APIRouter.add_api_route`` / ``add_api_websocket_route``: wrap
+       endpoints so their services are resolved directly (fast path)
+    2. ``analyze_param``: turn service parameters FastAPI still sees (in
+       ``Depends()`` functions, or endpoints that weren't wrapped) into
+       ``Depends()`` on a resolver
 
     This allows routers to be defined before services are registered.
     """
     global _patched, _original_analyze_param
+    global _original_add_api_route, _original_add_api_websocket_route
     if _patched:
         return
 
     try:
         from fastapi.dependencies import utils as dep_utils
+        from fastapi.routing import APIRouter
         from pydantic_core import PydanticUndefined
 
-        # Store the original function for potential restoration
-        _original_analyze_param = dep_utils.analyze_param
-        original_analyze_param = _original_analyze_param
+        original_analyze_param = dep_utils.analyze_param
+        original_add_api_route = APIRouter.add_api_route
+        original_add_api_websocket_route = APIRouter.add_api_websocket_route
 
+        # Takes only the arguments it changes and passes the rest through:
+        # FastAPI renames the others between releases (e.g. is_path_param
+        # became path_param_names).
         @functools.wraps(original_analyze_param)
         def patched_analyze_param(
             *,
             param_name: str,
             annotation: Any,
             value: Any,
-            is_path_param: bool,
             **kwargs: Any,
         ) -> Any:
             # Check if no default is set (inspect._empty, PydanticUndefined, or None)
@@ -114,44 +149,14 @@ def _apply_patch() -> None:
                 or value is inspect.Parameter.empty
             )
 
-            # Determine if this parameter should be treated as an injectable service:
-            # 1. Protocol/ABC → always injectable (works before registration)
-            # 2. Registered concrete class → injectable
-            services = get_global_services()
-            is_injectable = False
-
-            if has_no_default and isinstance(annotation, type):
-                if _is_potential_service_type(annotation):
-                    # Protocols and ABCs are always injectable
-                    is_injectable = True
-                elif services is not None and services.is_registered(annotation):
-                    # Concrete classes that are explicitly registered
-                    is_injectable = True
-
-            if is_injectable:
-                # Create a dependency resolver that looks up the service at request time
-                service_type = annotation  # Capture for closure
-
-                def make_resolver(svc_type: type) -> Callable[[], Any]:
-                    def resolver() -> Any:
-                        svc = get_global_services()
-                        if svc is None:
-                            from .exceptions import ServiceNotRegisteredError
-                            raise ServiceNotRegisteredError(
-                                "No service container configured. "
-                                "Create an AppBuilder before handling requests."
-                            )
-                        if not svc.is_registered(svc_type):
-                            from .exceptions import ServiceNotRegisteredError
-                            raise ServiceNotRegisteredError(
-                                f"Service {svc_type.__name__} is not registered. "
-                                f"Register it with builder.services.add_*()"
-                            )
-                        return svc.resolve(svc_type)
-                    return resolver
-
-                # Replace with a Depends call
-                value = Depends(make_resolver(service_type))
+            if (
+                has_no_default
+                and isinstance(annotation, type)
+                and _is_injectable(annotation)
+            ):
+                # Look the service up at request time, so it can be
+                # registered after the router was defined
+                value = Depends(_make_resolver(annotation))
                 # Change annotation to Any to avoid Pydantic validation
                 annotation = Any
 
@@ -159,15 +164,45 @@ def _apply_patch() -> None:
                 param_name=param_name,
                 annotation=annotation,
                 value=value,
-                is_path_param=is_path_param,
                 **kwargs,
             )
 
+        @functools.wraps(original_add_api_route)
+        def add_api_route(
+            self: APIRouter,
+            path: str,
+            endpoint: Callable[..., Any],
+            *args: Any,
+            **kwargs: Any,
+        ) -> None:
+            original_add_api_route(
+                self, path, _inject_endpoint(endpoint), *args, **kwargs
+            )
+
+        @functools.wraps(original_add_api_websocket_route)
+        def add_api_websocket_route(
+            self: APIRouter,
+            path: str,
+            endpoint: Callable[..., Any],
+            *args: Any,
+            **kwargs: Any,
+        ) -> None:
+            original_add_api_websocket_route(
+                self, path, _inject_endpoint(endpoint), *args, **kwargs
+            )
+
         dep_utils.analyze_param = patched_analyze_param
+        APIRouter.add_api_route = add_api_route  # type: ignore[method-assign]
+        APIRouter.add_api_websocket_route = add_api_websocket_route  # type: ignore[method-assign]
+
+        _original_analyze_param = original_analyze_param
+        _original_add_api_route = original_add_api_route
+        _original_add_api_websocket_route = original_add_api_websocket_route
         _patched = True
     except Exception as e:
         # If patching fails, log a warning
         import warnings
+
         warnings.warn(
             f"Failed to patch FastAPI for automatic DI. "
             f"Use InjectableRouter instead. Error: {e}",
@@ -178,22 +213,30 @@ def _apply_patch() -> None:
 def _reset_patch() -> None:
     """Reset the patch state (for testing).
 
-    This restores the original analyze_param function and clears the services.
+    This restores the original FastAPI functions and clears the services.
     After calling this, _apply_patch() can be called again.
     """
     global _patched, _global_services, _original_analyze_param
+    global _original_add_api_route, _original_add_api_websocket_route
 
-    # Restore original function if we have it
-    if _original_analyze_param is not None:
-        try:
-            from fastapi.dependencies import utils as dep_utils
+    try:
+        from fastapi.dependencies import utils as dep_utils
+        from fastapi.routing import APIRouter
+    except ImportError:
+        pass
+    else:
+        if _original_analyze_param is not None:
             dep_utils.analyze_param = _original_analyze_param
-        except ImportError:
-            pass
+        if _original_add_api_route is not None:
+            APIRouter.add_api_route = _original_add_api_route  # type: ignore[method-assign]
+        if _original_add_api_websocket_route is not None:
+            APIRouter.add_api_websocket_route = _original_add_api_websocket_route  # type: ignore[method-assign]
 
     _patched = False
     _global_services = None
     _original_analyze_param = None
+    _original_add_api_route = None
+    _original_add_api_websocket_route = None
 
 
 # Apply patch at module import time

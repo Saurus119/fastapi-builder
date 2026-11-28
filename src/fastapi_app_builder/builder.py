@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import TYPE_CHECKING
+from collections.abc import Callable, Iterable, Iterator
+from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, FastAPI
 
@@ -351,10 +351,24 @@ class AppBuilder:
                     )
             else:
                 # Validate standard APIRouter endpoints
-                for base_route in controller.routes:
-                    if hasattr(base_route, "endpoint"):
-                        errors.extend(
-                            self._services.validate_endpoint(base_route.endpoint)
-                        )
+                for endpoint in _iter_endpoints(controller.routes):
+                    errors.extend(self._services.validate_endpoint(endpoint))
 
         return errors
+
+
+def _iter_endpoints(routes: Iterable[Any]) -> Iterator[Callable[..., Any]]:
+    """Yield the endpoint of every route, including routes of nested routers.
+
+    Older FastAPI copies an included router's routes into the parent. Newer
+    FastAPI keeps the included router as one route pointing at it
+    (``original_router``), so its routes are only reachable through that.
+    """
+    for route in routes:
+        endpoint = getattr(route, "endpoint", None)
+        if endpoint is not None:
+            yield endpoint
+            continue
+        nested = getattr(route, "original_router", None)
+        if nested is not None:
+            yield from _iter_endpoints(nested.routes)

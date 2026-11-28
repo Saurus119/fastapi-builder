@@ -1,3 +1,11 @@
+"""Inject services into endpoints without going through ``Depends()``.
+
+FastAPI solves every ``Depends()`` parameter with its dependency machinery,
+which costs several microseconds per parameter on every request. Instead, the
+service parameters of an endpoint are hidden from FastAPI, and a thin wrapper
+resolves all of them in one plain call right before the endpoint runs.
+"""
+
 from __future__ import annotations
 
 import inspect
@@ -5,82 +13,103 @@ from collections.abc import Callable
 from functools import wraps
 from typing import Any, get_type_hints
 
-from fastapi import Depends
+from .container import ORIGINAL_ENDPOINT_ATTR, Services
 
-from .container import Services
+_INJECTABLE_KINDS = (
+    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    inspect.Parameter.KEYWORD_ONLY,
+)
 
 
-def create_service_dependency(
-    service_type: type,
-    services: Services,
-) -> Callable[[], Any]:
-    """Create a FastAPI dependency function for a service type."""
+def find_service_params(
+    endpoint: Callable[..., Any],
+    is_service: Callable[[type], bool],
+) -> dict[str, type] | None:
+    """Find the endpoint parameters to inject, as ``{name: service type}``.
 
-    def dependency() -> Any:
-        return services.resolve(service_type)
+    A parameter is injected when it has no default (or ``None``) and its
+    annotation is a class that ``is_service`` accepts. Returns ``None`` if the
+    endpoint can't be wrapped safely (not a plain function, or annotations
+    that can't be evaluated); FastAPI then handles it as usual.
+    """
+    if hasattr(endpoint, ORIGINAL_ENDPOINT_ATTR):
+        return {}  # Already wrapped, e.g. re-added by include_router()
 
-    return dependency
+    if not (inspect.isfunction(endpoint) or inspect.ismethod(endpoint)):
+        return None
+
+    try:
+        signature = inspect.signature(endpoint)
+        # include_extras keeps Annotated[...] intact, as FastAPI sees it
+        hints = get_type_hints(endpoint, include_extras=True)
+    except Exception:
+        return None
+
+    params: dict[str, type] = {}
+    for name, param in signature.parameters.items():
+        default = param.default
+        if default is not inspect.Parameter.empty and default is not None:
+            continue
+        if param.kind not in _INJECTABLE_KINDS:
+            continue
+        hint = hints.get(name)
+        if isinstance(hint, type) and is_service(hint):
+            params[name] = hint
+    return params
+
+
+def inject_services(
+    endpoint: Callable[..., Any],
+    service_params: dict[str, type],
+    get_services: Callable[[], Services],
+) -> Callable[..., Any]:
+    """Wrap ``endpoint`` so ``service_params`` are resolved, not FastAPI params.
+
+    The wrapper's signature drops the service parameters, so FastAPI never
+    sees them. ``get_services`` is called per request, which lets the
+    container be configured after the route was defined.
+    """
+    signature = inspect.signature(endpoint)
+    visible = [p for p in signature.parameters.values() if p.name not in service_params]
+    injections = tuple(service_params.items())
+
+    # Same rule FastAPI uses to decide whether to await the endpoint
+    if inspect.iscoroutinefunction(inspect.unwrap(endpoint)):
+
+        @wraps(endpoint)
+        async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+            resolve = get_services().resolve
+            for name, service_type in injections:
+                kwargs[name] = resolve(service_type)
+            return await endpoint(*args, **kwargs)
+
+        wrapper: Callable[..., Any] = async_wrapper
+    else:
+
+        @wraps(endpoint)
+        def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
+            resolve = get_services().resolve
+            for name, service_type in injections:
+                kwargs[name] = resolve(service_type)
+            return endpoint(*args, **kwargs)
+
+        wrapper = sync_wrapper
+
+    wrapper.__signature__ = signature.replace(parameters=visible)  # type: ignore[attr-defined]
+    setattr(wrapper, ORIGINAL_ENDPOINT_ATTR, endpoint)
+    return wrapper
 
 
 def wrap_endpoint(
     endpoint: Callable[..., Any],
     services: Services,
 ) -> Callable[..., Any]:
-    """Wrap endpoint to inject services automatically using FastAPI's Depends.
+    """Wrap an endpoint to inject the services registered in ``services``.
 
-    This function inspects the endpoint's type hints, identifies parameters
-    that are registered services, and creates a wrapper that uses FastAPI's
-    Depends mechanism to inject them.
+    Used by ``InjectableRouter``. Parameters whose type is registered are
+    resolved directly instead of through FastAPI's ``Depends()``.
     """
-    sig = inspect.signature(endpoint)
-
-    try:
-        hints = get_type_hints(endpoint)
-    except Exception:
-        # If we can't get type hints, return original endpoint
-        return endpoint
-
-    # Identify which params are registered services
-    service_params: dict[str, type] = {}
-    for name, hint in hints.items():
-        if name == "return":
-            continue
-        if services.is_registered(hint):
-            service_params[name] = hint
-
-    # No services to inject - return original
+    service_params = find_service_params(endpoint, services.is_registered)
     if not service_params:
         return endpoint
-
-    # Build new parameters - replace service types with Depends() defaults
-    new_params = []
-    for param in sig.parameters.values():
-        if param.name in service_params:
-            service_type = service_params[param.name]
-            dependency = create_service_dependency(service_type, services)
-            new_param = param.replace(
-                default=Depends(dependency),
-                annotation=Any,  # Use Any to avoid Pydantic validation issues
-            )
-            new_params.append(new_param)
-        else:
-            new_params.append(param)
-
-    is_async = inspect.iscoroutinefunction(endpoint)
-
-    if is_async:
-
-        @wraps(endpoint)
-        async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-            return await endpoint(*args, **kwargs)
-
-        async_wrapper.__signature__ = sig.replace(parameters=new_params)  # type: ignore[attr-defined]
-        return async_wrapper
-    else:
-
-        @wraps(endpoint)
-        def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
-            return endpoint(*args, **kwargs)
-
-        sync_wrapper.__signature__ = sig.replace(parameters=new_params)  # type: ignore[attr-defined]
-        return sync_wrapper
+    return inject_services(endpoint, service_params, lambda: services)
