@@ -33,6 +33,10 @@ _CtorParam = tuple[str, Any, bool]
 
 _VAR_KINDS = (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
 
+# typing.Protocol itself, typed loosely so comparing a class to it type-checks
+# the same way under every mypy version
+_PROTOCOL: Any = Protocol
+
 # Set on endpoints wrapped for injection (see wrapper.py), pointing at the
 # original function. Validation inspects the original, whose signature still
 # lists the service parameters the wrapper hides from FastAPI.
@@ -62,8 +66,7 @@ def is_potential_service_type(annotation: Any) -> TypeGuard[type]:
 
     # Protocol classes, or classes that explicitly implement one
     for base in annotation.__mro__:
-        is_protocol = getattr(base, "_is_protocol", False)
-        if is_protocol and base is not Protocol:  # type: ignore[comparison-overlap]
+        if getattr(base, "_is_protocol", False) and base is not _PROTOCOL:
             return True
 
     if isinstance(annotation, ABCMeta) or ABC in annotation.__mro__:

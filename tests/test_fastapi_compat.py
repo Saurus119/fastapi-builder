@@ -149,8 +149,22 @@ class PublicUser(BaseModel):
     name: str
 
 
-def _route(app: FastAPI, path: str) -> APIRoute:
-    return next(r for r in app.routes if isinstance(r, APIRoute) and r.path == path)
+def _route(app: FastAPI, name: str) -> APIRoute:
+    """Find an endpoint's route by name, also inside nested routers.
+
+    Newer FastAPI keeps an included router nested (``original_router``)
+    instead of copying its routes into the app.
+    """
+
+    def walk(routes):  # type: ignore[no-untyped-def]
+        for route in routes:
+            if isinstance(route, APIRoute):
+                yield route
+            nested = getattr(route, "original_router", None)
+            if nested is not None:
+                yield from walk(nested.routes)
+
+    return next(route for route in walk(app.routes) if route.name == name)
 
 
 @pytest.mark.parametrize("router_cls", ROUTERS)
@@ -168,7 +182,7 @@ class TestDirectInjection:
         builder.add_controller(router)
         app = builder.build()
 
-        assert _route(app, "/greet/{name}").dependant.dependencies == []
+        assert _route(app, "greet").dependant.dependencies == []
         response = TestClient(app).get("/greet/Ann")
         assert response.json() == {"message": "Hello, Ann!"}
 
@@ -228,10 +242,26 @@ def test_nested_routers_wrap_endpoint_once() -> None:
     builder.add_controller(outer)
     app = builder.build()
 
-    endpoint = _route(app, "/outer/inner/greet").endpoint
+    endpoint = _route(app, "greet").endpoint
     assert endpoint.__wrapped__ is greet  # One wrapper, not a wrapper of a wrapper
     response = TestClient(app).get("/outer/inner/greet")
     assert response.json() == {"message": "Hello, nested!"}
+
+
+def test_validation_covers_nested_routers() -> None:
+    builder = AppBuilder()  # IGreetingService is not registered
+    inner = APIRouter(prefix="/inner")
+
+    @inner.get("/greet")
+    async def greet(greeting_service: IGreetingService) -> dict:
+        return {}
+
+    outer = APIRouter(prefix="/outer")
+    outer.include_router(inner)
+    builder.add_controller(outer)
+
+    with pytest.raises(ValidationError, match="IGreetingService"):
+        builder.build()
 
 
 def test_services_in_own_depends_functions_and_overrides() -> None:

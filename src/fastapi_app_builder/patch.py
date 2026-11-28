@@ -131,13 +131,15 @@ def _apply_patch() -> None:
         original_add_api_route = APIRouter.add_api_route
         original_add_api_websocket_route = APIRouter.add_api_websocket_route
 
+        # Takes only the arguments it changes and passes the rest through:
+        # FastAPI renames the others between releases (e.g. is_path_param
+        # became path_param_names).
         @functools.wraps(original_analyze_param)
         def patched_analyze_param(
             *,
             param_name: str,
             annotation: Any,
             value: Any,
-            is_path_param: bool,
             **kwargs: Any,
         ) -> Any:
             # Check if no default is set (inspect._empty, PydanticUndefined, or None)
@@ -162,7 +164,6 @@ def _apply_patch() -> None:
                 param_name=param_name,
                 annotation=annotation,
                 value=value,
-                is_path_param=is_path_param,
                 **kwargs,
             )
 
