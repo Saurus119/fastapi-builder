@@ -9,16 +9,14 @@ from fastapi_app_builder.wrapper import wrap_endpoint
 from .conftest import GreetingService, IGreetingService
 
 
-def _is_depends(obj) -> bool:
-    """Check if an object is a FastAPI Depends instance."""
-    # Depends objects have a 'dependency' attribute
-    return hasattr(obj, "dependency") and callable(obj.dependency)
-
-
 class TestWrapEndpoint:
-    """Tests for the wrap_endpoint function."""
+    """Tests for the wrap_endpoint function.
 
-    def test_wraps_async_endpoint_with_service(
+    Service parameters are hidden from FastAPI (removed from the signature it
+    reads) and resolved by the wrapper when the endpoint is called.
+    """
+
+    async def test_wraps_async_endpoint_with_service(
         self, services: Services
     ) -> None:
         services.add_singleton(IGreetingService, GreetingService)
@@ -30,13 +28,9 @@ class TestWrapEndpoint:
 
         wrapped = wrap_endpoint(endpoint, services)
 
-        # Check that the signature was modified to have Depends
-        sig = inspect.signature(wrapped)
-        assert "name" in sig.parameters
-        assert "greeting_service" in sig.parameters
-        # The service param should have a Depends default
-        param = sig.parameters["greeting_service"]
-        assert _is_depends(param.default)
+        assert list(inspect.signature(wrapped).parameters) == ["name"]
+        assert inspect.iscoroutinefunction(wrapped)
+        assert await wrapped(name="World") == {"message": "Hello, World!"}
 
     def test_wraps_sync_endpoint_with_service(
         self, services: Services
@@ -48,11 +42,9 @@ class TestWrapEndpoint:
 
         wrapped = wrap_endpoint(endpoint, services)
 
-        sig = inspect.signature(wrapped)
-        assert "name" in sig.parameters
-        assert "greeting_service" in sig.parameters
-        param = sig.parameters["greeting_service"]
-        assert _is_depends(param.default)
+        assert list(inspect.signature(wrapped).parameters) == ["name"]
+        assert not inspect.iscoroutinefunction(wrapped)
+        assert wrapped(name="World") == {"message": "Hello, World!"}
 
     def test_returns_original_if_no_services(
         self, services: Services
@@ -76,8 +68,9 @@ class TestWrapEndpoint:
 
         assert wrapped.__name__ == "my_endpoint"
         assert wrapped.__doc__ == "My endpoint docstring."
+        assert inspect.signature(wrapped).return_annotation is dict
 
-    def test_handles_multiple_services(self, services: Services) -> None:
+    async def test_handles_multiple_services(self, services: Services) -> None:
         class IAnotherService(Protocol):
             def process(self) -> str:
                 ...
@@ -100,12 +93,11 @@ class TestWrapEndpoint:
 
         wrapped = wrap_endpoint(endpoint, services)
 
-        sig = inspect.signature(wrapped)
-        # Both service params should be there with Depends defaults
-        assert "greeting_service" in sig.parameters
-        assert "another_service" in sig.parameters
-        assert _is_depends(sig.parameters["greeting_service"].default)
-        assert _is_depends(sig.parameters["another_service"].default)
+        assert list(inspect.signature(wrapped).parameters) == []
+        assert await wrapped() == {
+            "greeting": "Hello, Test!",
+            "processed": "processed",
+        }
 
     def test_preserves_non_service_parameters(
         self, services: Services
@@ -123,13 +115,16 @@ class TestWrapEndpoint:
         wrapped = wrap_endpoint(endpoint, services)
 
         sig = inspect.signature(wrapped)
-        params = list(sig.parameters.keys())
-
-        assert "user_id" in params
-        assert "name" in params
-        assert "count" in params
-        assert "greeting_service" in params
+        assert list(sig.parameters) == ["user_id", "name", "count"]
         # Non-service params should keep their original defaults
         assert sig.parameters["count"].default == 1
-        # Service param should have Depends default
-        assert _is_depends(sig.parameters["greeting_service"].default)
+
+    def test_does_not_wrap_twice(self, services: Services) -> None:
+        services.add_singleton(IGreetingService, GreetingService)
+
+        async def endpoint(greeting_service: IGreetingService) -> dict:
+            return {}
+
+        wrapped = wrap_endpoint(endpoint, services)
+
+        assert wrap_endpoint(wrapped, services) is wrapped

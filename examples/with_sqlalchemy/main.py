@@ -13,9 +13,9 @@ Note: Requires sqlalchemy to be installed:
 """
 
 from sqlalchemy import create_engine
-from sqlalchemy.orm import Session, sessionmaker
 
 from fastapi_app_builder import AppBuilder
+from fastapi_app_builder.installers import install_database_with_engine
 
 from .controllers import router as user_router
 from .models import Base
@@ -25,22 +25,12 @@ from .services import IUserService, UserService
 # Database setup
 DATABASE_URL = "sqlite:///./example.db"
 engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 # Create tables
 Base.metadata.create_all(bind=engine)
 
 
 # Installer functions for modular configuration
-def install_database(builder: AppBuilder) -> None:
-    """Configure database session."""
-
-    def create_session() -> Session:
-        return SessionLocal()
-
-    builder.services.add_scoped_factory(Session, create_session)
-
-
 def install_repositories(builder: AppBuilder) -> None:
     """Configure repository services."""
     builder.services.add_scoped(IUserRepository, UserRepository)
@@ -61,8 +51,9 @@ builder.with_description(
     "Example demonstrating fastapi-app-builder with SQLAlchemy"
 )
 
-# Install components
-builder.install(install_database)
+# Install components. The database installer registers a scoped Session:
+# one per request, closed when the request ends.
+builder.install(install_database_with_engine(engine))
 builder.install(install_repositories)
 builder.install(install_services)
 

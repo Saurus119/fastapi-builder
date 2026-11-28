@@ -1,6 +1,6 @@
 [project]
 name = "fastapi-app-builder"
-version = "0.1.0b1"
+version = "0.1.0b2"
 description = "ASP.NET Core-style dependency injection for FastAPI"
 readme = "README.md"
 license = { text = "MIT" }
@@ -43,6 +43,8 @@ dev = [
     "ruff>=0.8.0",
     "mypy>=1.9.0",
     "coverage>=7.0.0",
+    "sqlalchemy[asyncio]>=2.0.0",
+    "aiosqlite>=0.20.0",
 ]
 all = [
     "sqlalchemy>=2.0.0",
@@ -63,6 +65,7 @@ packages = ["src/fastapi_app_builder"]
 
 [tool.hatch.build.targets.sdist]
 exclude = [
+    "benchmarks/",
     "demo/",
     "examples/",
     "tests/",

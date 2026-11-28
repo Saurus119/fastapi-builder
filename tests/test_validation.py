@@ -1,6 +1,12 @@
 """Tests for validation logic."""
 
+import datetime
+import enum
+import uuid
+
 import pytest
+from fastapi import BackgroundTasks, Depends, Request
+from pydantic import BaseModel
 
 from fastapi_app_builder import AppBuilder, InjectableRouter, Services, ValidationError
 
@@ -88,6 +94,58 @@ class TestEndpointValidation:
         errors = services.validate_endpoint(endpoint)
 
         assert errors == []
+
+    def test_validate_endpoint_ignores_types_fastapi_handles(
+        self, services: Services
+    ) -> None:
+        class Color(str, enum.Enum):
+            RED = "red"
+
+        class Body(BaseModel):
+            name: str
+
+        async def endpoint(
+            item_id: uuid.UUID,
+            color: Color,
+            body: Body,
+            request: Request,
+            tasks: BackgroundTasks,
+        ) -> dict:
+            return {}
+
+        errors = services.validate_endpoint(endpoint)
+
+        assert errors == []
+
+    def test_validate_endpoint_ignores_explicit_depends(
+        self, services: Services
+    ) -> None:
+        def get_greeter() -> GreetingService:
+            return GreetingService()
+
+        async def endpoint(
+            greeting_service: IGreetingService = Depends(get_greeter),  # noqa: B008
+        ) -> dict:
+            return {}
+
+        errors = services.validate_endpoint(endpoint)
+
+        assert errors == []
+
+    def test_validate_allows_unregistered_constructor_param_with_default(
+        self, services: Services
+    ) -> None:
+        class Poller:
+            def __init__(
+                self,
+                interval: datetime.timedelta = datetime.timedelta(seconds=5),
+            ) -> None:
+                self.interval = interval
+
+        services.add_singleton(Poller)
+
+        assert services.validate() == []
+        assert services.resolve(Poller).interval == datetime.timedelta(seconds=5)
 
 
 class TestBuildValidation:
