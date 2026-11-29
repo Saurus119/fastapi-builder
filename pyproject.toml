@@ -1,6 +1,6 @@
 [project]
 name = "fastapi-app-builder"
-version = "0.1.0b2"
+version = "0.1.0b3"
 description = "ASP.NET Core-style dependency injection for FastAPI"
 readme = "README.md"
 license = { text = "MIT" }
