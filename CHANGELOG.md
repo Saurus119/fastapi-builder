@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0b3] - 2026-11-29
+
+### Fixed
+- Defining a route crashed with recent FastAPI releases (seen with 0.165)
+  with `TypeError: analyze_param() missing 1 required keyword-only argument:
+  'is_path_param'`, because FastAPI changed an internal function this library
+  patches. The patch now passes FastAPI's arguments through, so it works with
+  older and newer FastAPI. 0.1.0b1 and 0.1.0b2 are affected: upgrade to this
+  release
+- With recent FastAPI, startup validation skipped the endpoints of routers
+  added with `include_router()`, because FastAPI now keeps included routers
+  nested instead of copying their routes
+
+### Changed
+- The benchmark now defines every variant's endpoint on an `APIRouter`
+  included into the app, as real apps are organized. The README's numbers are
+  measured with FastAPI 0.165
+
 ## [0.1.0b2] - 2026-11-29
 
 ### Upgrading
@@ -49,9 +67,10 @@ Four behavior changes could affect existing apps:
   wiring the same services through FastAPI's `Depends()`
 
 ### Changed
-- Request handling is about 7x faster. In the included benchmark, a request
-  using a layered service graph went from 541 µs to 75 µs, and throughput from
-  about 2,700 to 12,100 requests per second. That is now faster than wiring the
+- Request handling is about 7x faster. In the included benchmark (FastAPI
+  0.128), a request using a layered service graph went from 541 µs to 75 µs,
+  and throughput from about 2,700 to 12,100 requests per second. That is now
+  faster than wiring the
   same services with FastAPI's `Depends()` (see the README's Performance
   section):
   - Endpoint services are resolved directly by a thin wrapper, instead of

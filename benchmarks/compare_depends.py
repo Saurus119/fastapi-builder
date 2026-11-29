@@ -3,8 +3,8 @@
 Builds the same service graph several ways and measures the per-request cost:
 
 - hand-wired:          objects created inline in the endpoint (no DI; the floor)
-- Depends (def):       FastAPI Depends() with plain ``def`` providers, the style
-                       FastAPI's docs use
+- Depends (def):       FastAPI Depends() with plain ``def`` providers, each of
+                       which FastAPI runs in its threadpool
 - Depends (async def): FastAPI Depends() with ``async def`` providers, the
                        fastest way to write it by hand
 - fastapi-app-builder: services registered in AppBuilder, injected by type
@@ -17,6 +17,8 @@ Scenarios:
   (a ``yield`` dependency in FastAPI, a ``dispose`` function here)
 - single: one service with no dependencies of its own
 
+Every variant defines its endpoint on an APIRouter included into the app, the
+way real apps are organized (and the way fastapi-app-builder adds controllers).
 Requests are sent straight to the ASGI app, in-process, so the numbers are the
 framework and DI cost alone, without network or server overhead. Each variant
 runs in a fresh process, because importing fastapi_app_builder patches FastAPI.
@@ -121,21 +123,30 @@ class Greeter:
 
 
 # ----------------------------------------------------------------------- apps
-def manual_app(scenario: str) -> Any:
+def app_with(router: Any) -> Any:
+    """An app that includes ``router``, as fastapi-app-builder does too."""
     from fastapi import FastAPI
 
     app = FastAPI()
+    app.include_router(router)
+    return app
+
+
+def manual_app(scenario: str) -> Any:
+    from fastapi import APIRouter
+
+    router = APIRouter()
     cache = Cache()
 
     if scenario == "single":
 
-        @app.get("/users/{user_id}")
+        @router.get("/users/{user_id}")
         async def single(user_id: int) -> dict[str, Any]:
             return {"message": Greeter().greet()}
 
-        return app
+        return app_with(router)
 
-    @app.get("/users/{user_id}")
+    @router.get("/users/{user_id}")
     async def layered(user_id: int) -> dict[str, Any]:
         db = DbContext()
         try:
@@ -145,13 +156,13 @@ def manual_app(scenario: str) -> Any:
         finally:
             db.close()
 
-    return app
+    return app_with(router)
 
 
 def depends_app(scenario: str, is_async: bool) -> Any:
-    from fastapi import Depends, FastAPI
+    from fastapi import APIRouter, Depends
 
-    app = FastAPI()
+    router = APIRouter()
     shared_cache = Cache()
 
     if scenario == "single":
@@ -165,13 +176,13 @@ def depends_app(scenario: str, is_async: bool) -> Any:
             def get_greeter() -> Greeter:
                 return Greeter()
 
-        @app.get("/users/{user_id}")
+        @router.get("/users/{user_id}")
         async def single(
             user_id: int, greeter: Annotated[Greeter, Depends(get_greeter)]
         ) -> dict[str, Any]:
             return {"message": greeter.greet()}
 
-        return app
+        return app_with(router)
 
     cleanup = scenario == "cleanup"
 
@@ -238,7 +249,7 @@ def depends_app(scenario: str, is_async: bool) -> Any:
         def get_audit(repo: Annotated[UserRepository, Depends(get_repo)]) -> AuditLog:
             return AuditLog(repo)
 
-    @app.get("/users/{user_id}")
+    @router.get("/users/{user_id}")
     async def layered(
         user_id: int,
         service: Annotated[UserService, Depends(get_user_service)],
@@ -247,7 +258,7 @@ def depends_app(scenario: str, is_async: bool) -> Any:
         audit.record("read")
         return service.get_user(user_id)
 
-    return app
+    return app_with(router)
 
 
 def builder_app(scenario: str) -> Any:

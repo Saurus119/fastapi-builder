@@ -332,19 +332,19 @@ Injecting services with fastapi-app-builder is faster than wiring the same servi
 
 | Scenario | Hand-wired (no DI) | `Depends()`, `def` providers | `Depends()`, `async def` providers | fastapi-app-builder |
 |---|---:|---:|---:|---:|
-| Layered services | 66 µs | 829 µs | 96 µs | **75 µs** |
-| Layered + DB cleanup | 65 µs | 924 µs | 109 µs | **78 µs** |
-| One service, no dependencies | 63 µs | 212 µs | 69 µs | **68 µs** |
+| Layered services | 83 µs | 773 µs | 146 µs | **92 µs** |
+| Layered + DB cleanup | 82 µs | 782 µs | 175 µs | **94 µs** |
+| One service, no dependencies | 81 µs | 206 µs | 93 µs | **87 µs** |
 
-Time per request; lower is better. In the layered scenario, the endpoint uses a service and an audit log, which share a repository, which uses a DB context; the service also uses a singleton cache. The cleanup variant closes the DB context after each request, with a `yield` dependency in FastAPI and a `dispose` function here. Requests are sent straight to the ASGI app, so the numbers are framework and DI overhead only, without network or server time. Measured with Python 3.13 and FastAPI 0.128 on Windows 11. Run [`benchmarks/compare_depends.py`](benchmarks/compare_depends.py) to measure on your own machine; the `def` column varies most between runs.
+Time per request; lower is better. In the layered scenario, the endpoint uses a service and an audit log, which share a repository, which uses a DB context; the service also uses a singleton cache. The cleanup variant closes the DB context after each request, with a `yield` dependency in FastAPI and a `dispose` function here. Every variant defines its endpoint on an `APIRouter` included into the app. Requests are sent straight to the ASGI app, so the numbers are framework and DI overhead only, without network or server time. Measured with Python 3.13 and FastAPI 0.165 on Windows 11. Run [`benchmarks/compare_depends.py`](benchmarks/compare_depends.py) to measure on your own machine; the `def` column varies most between runs.
 
 Why it's faster:
 
-- **No `Depends()` per service.** FastAPI solves every `Depends()` parameter with its dependency machinery, which costs roughly 5–6 µs per parameter per request. fastapi-app-builder hides service parameters from FastAPI and resolves all of them in one plain call before the endpoint runs, and services depend on each other through ordinary constructor calls.
-- **No threadpool hops.** FastAPI runs every plain `def` provider in its threadpool, so the style FastAPI's docs use pays a thread hop per provider on every request. That's why the `def` column is so much slower, and it gets worse under concurrent load. Services are resolved in the same call as the endpoint.
+- **No `Depends()` per service.** FastAPI solves every `Depends()` parameter with its dependency machinery, which costs several microseconds per parameter on every request. fastapi-app-builder hides service parameters from FastAPI and resolves all of them in one plain call before the endpoint runs, and services depend on each other through ordinary constructor calls.
+- **No threadpool hops.** FastAPI runs every plain `def` provider in its threadpool, so each one costs a thread hop on every request. That's why the `def` column is so much slower, and it gets worse under concurrent load. Services are resolved in the same call as the endpoint.
 - **Cleanup without generators.** A `yield` dependency needs its own context manager on every request; a `dispose` function is one call after the response.
 
-With a single service and nothing behind it, plain `async def` `Depends()` and fastapi-app-builder cost about the same. The gap grows with every service in the graph.
+With a single service and nothing behind it, the difference is small. It grows with every service in the graph.
 
 ## API Reference
 
